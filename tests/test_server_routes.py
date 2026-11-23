@@ -1,9 +1,20 @@
 import unittest
-from app import app, db
+from app import (
+    app,
+    db,
+    _rate_limit_records,
+    _alert_email_cooldowns,
+    _scanner_404_records,
+    _scanner_burst_cooldowns,
+)
 
 class TestServerIntegrity(unittest.TestCase):
     def setUp(self):
         self.client = app.test_client()
+        _rate_limit_records.clear()
+        _alert_email_cooldowns.clear()
+        _scanner_404_records.clear()
+        _scanner_burst_cooldowns.clear()
         with app.app_context():
             db.create_all()
 

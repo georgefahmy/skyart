@@ -7,7 +7,18 @@ password validation, session persistence, drawing isolation, and rate limiting.
 import json
 import os
 import unittest
-from app import app, db, SkyArtUser, SkyArtDrawing, SkyArtPasswordResetToken, _rate_limit_records
+from app import (
+    app,
+    db,
+    SkyArtUser,
+    SkyArtDrawing,
+    SkyArtPasswordResetToken,
+    SkyArtAlert,
+    _rate_limit_records,
+    _alert_email_cooldowns,
+    _scanner_404_records,
+    _scanner_burst_cooldowns,
+)
 
 
 class SkyArtAuthTestCase(unittest.TestCase):
@@ -22,8 +33,11 @@ class SkyArtAuthTestCase(unittest.TestCase):
         with app.app_context():
             db.create_all()
 
-        # Clear rate limit records between tests
+        # Clear rate limit & alert tracking records between tests
         _rate_limit_records.clear()
+        _alert_email_cooldowns.clear()
+        _scanner_404_records.clear()
+        _scanner_burst_cooldowns.clear()
 
     def tearDown(self):
         with app.app_context():
@@ -31,6 +45,7 @@ class SkyArtAuthTestCase(unittest.TestCase):
             try:
                 SkyArtUser.query.delete()
                 SkyArtDrawing.query.delete()
+                SkyArtAlert.query.delete()
                 db.session.commit()
             except Exception:
                 pass

@@ -4,11 +4,13 @@ SkyArt - GPS Flight Art & ForeFlight Flight Plan Generator
 Standalone server application.
 """
 
+import html
 import json
 import logging
 import os
 import re
 import secrets
+import threading
 import time
 import uuid
 import urllib.parse
@@ -42,7 +44,7 @@ if os.path.exists(ENV_FILE):
         pass
 
 app = Flask(__name__, instance_path=INSTANCE_DIR)
-APP_VERSION = "2.3.5"
+APP_VERSION = "2.3.6"
 TERMS_VERSION = "1.0"
 TERMS_LAST_UPDATED = "November 20, 2026"
 PRIVACY_VERSION = "1.0"
@@ -266,8 +268,129 @@ def validate_password_strength(password):
     return True, None
 
 
-# In-memory sliding window rate limiter
+# In-memory sliding window rate limiter & alert cooldown tracking
 _rate_limit_records = {}
+_alert_email_cooldowns = {}
+_scanner_404_records = {}
+_scanner_burst_cooldowns = {}
+
+_SUSPICIOUS_INPUT_PATTERNS = [
+    ("script tag", re.compile(r"<\s*script\b", re.IGNORECASE)),
+    ("javascript URI", re.compile(r"javascript\s*:", re.IGNORECASE)),
+    ("inline event handler", re.compile(r"\bon(?:error|load|click|mouseover)\s*=", re.IGNORECASE)),
+    ("iframe tag", re.compile(r"<\s*iframe\b", re.IGNORECASE)),
+    ("svg event handler", re.compile(r"<\s*svg\b[^>]*\bon\w+\s*=", re.IGNORECASE)),
+]
+
+_PRIVACY_REQUEST_REGEX = re.compile(
+    r"\b(delete my account|delete account|remove my data|delete my data|data deletion|erase my data|gdpr|ccpa|privacy request|data export)\b",
+    re.IGNORECASE,
+)
+
+_BENIGN_404_PATHS = {
+    "/favicon.ico",
+    "/apple-touch-icon.png",
+    "/apple-touch-icon-precomposed.png",
+    "/robots.txt",
+}
+
+_SUSPICIOUS_PROBE_TOKENS = (
+    ".env",
+    "/env.",
+    "wp-admin",
+    "wp-login",
+    ".php",
+    ".git",
+    "/actuator",
+    "/telescope",
+    "phpmyadmin",
+    "server-info",
+    "secret_token",
+    "local.xml",
+    "www.zip",
+    ".sql",
+    ".bak",
+    "composer.json",
+    "auth.json",
+    "package.json",
+)
+
+
+def get_alert_recipient_email():
+    return os.environ.get("ALERT_EMAIL", "vans.rv7.pilot@gmail.com").strip()
+
+
+def get_alert_cooldown_seconds():
+    try:
+        return int(os.environ.get("ALERT_COOLDOWN_SECONDS", 1800))
+    except (TypeError, ValueError):
+        return 1800
+
+
+def detect_suspicious_input(*texts):
+    """Detect active HTML/XSS injection patterns in user-supplied text."""
+    for text_val in texts:
+        if not text_val or not isinstance(text_val, str):
+            continue
+        for label, pattern in _SUSPICIOUS_INPUT_PATTERNS:
+            if pattern.search(text_val):
+                return label
+    return None
+
+
+def is_privacy_or_deletion_request(*texts):
+    """Detect user requests to delete or export personal/account data."""
+    for text_val in texts:
+        if not text_val or not isinstance(text_val, str):
+            continue
+        if _PRIVACY_REQUEST_REGEX.search(text_val):
+            return True
+    return False
+
+
+def is_suspicious_probe_path(path):
+    """Check whether a requested path matches common vulnerability scanner probes."""
+    if not path or not isinstance(path, str):
+        return False
+    lowered = path.lower()
+    return any(tok in lowered for tok in _SUSPICIOUS_PROBE_TOKENS)
+
+
+def record_scanner_404(ip_address, path):
+    """
+    Track 404 responses per IP over a 120s window to detect vulnerability scanners.
+    Returns (triggered, count, is_probe_burst).
+    """
+    if not ip_address or not path:
+        return False, 0, False
+    lower_path = path.lower().split("?", 1)[0]
+    if lower_path in _BENIGN_404_PATHS:
+        return False, 0, False
+
+    now = time.time()
+    window = 120
+    is_probe = is_suspicious_probe_path(lower_path)
+
+    entries = _scanner_404_records.get(ip_address, [])
+    valid = [(ts, pr, p) for (ts, pr, p) in entries if now - ts < window]
+    valid.append((now, is_probe, lower_path))
+    _scanner_404_records[ip_address] = valid
+
+    probe_count = sum(1 for (_, pr, _) in valid if pr)
+    total_count = len(valid)
+
+    last_burst_ts = _scanner_burst_cooldowns.get(ip_address, 0)
+    if now - last_burst_ts < window:
+        return False, total_count, False
+
+    if probe_count >= 6:
+        _scanner_burst_cooldowns[ip_address] = now
+        return True, probe_count, True
+    if total_count >= 15:
+        _scanner_burst_cooldowns[ip_address] = now
+        return True, total_count, False
+
+    return False, total_count, False
 
 
 def is_rate_limited(bucket_name, ip_address, max_requests, window_seconds):
@@ -329,6 +452,28 @@ def log_request_access(response):
     app.logger.info(
         f"[ACCESS] IP: {client_ip} | User: {user_str} | {request.method} {request.path} -> {response.status_code}"
     )
+
+    if response.status_code == 404:
+        triggered, hit_count, is_probe_burst = record_scanner_404(client_ip, request.path)
+        if triggered:
+            kind = "vulnerability probe burst" if is_probe_burst else "404 error burst"
+            record_security_alert(
+                "scanner_probe_burst",
+                f"Detected {kind} ({hit_count} hits in 120s, latest: {request.path[:100]})",
+                severity="MEDIUM",
+                ip_address=client_ip,
+                user=user,
+                details={"hitCount": hit_count, "probeBurst": is_probe_burst, "latestPath": request.path},
+            )
+    elif response.status_code >= 500:
+        record_security_alert(
+            "server_error",
+            f"HTTP {response.status_code} on {request.method} {request.path}",
+            severity="HIGH",
+            ip_address=client_ip,
+            user=user,
+        )
+
     return response
 
 
@@ -449,6 +594,43 @@ class SkyArtFeedback(db.Model):
             "message": self.message,
             "diagnostics": diag,
             "emailStatus": self.email_status,
+        }
+
+
+class SkyArtAlert(db.Model):
+    __tablename__ = "sky_art_alerts"
+
+    id = db.Column(db.Integer, primary_key=True, autoincrement=True)
+    created_at = db.Column(
+        db.DateTime, index=True, default=lambda: datetime.now(timezone.utc)
+    )
+    severity = db.Column(db.String(20), index=True, nullable=False, default="MEDIUM")
+    category = db.Column(db.String(64), index=True, nullable=False)
+    ip_address = db.Column(db.String(50), index=True, nullable=True)
+    user_id = db.Column(db.String(100), index=True, nullable=True)
+    user_email = db.Column(db.String(255), nullable=True)
+    endpoint = db.Column(db.String(200), nullable=True)
+    summary = db.Column(db.String(300), nullable=False)
+    details_json = db.Column(db.Text, nullable=True)
+    email_sent = db.Column(db.Boolean, default=False)
+
+    def to_dict(self):
+        try:
+            details = json.loads(self.details_json) if self.details_json else None
+        except Exception:
+            details = None
+        return {
+            "id": self.id,
+            "createdAt": self.created_at.isoformat() if self.created_at else None,
+            "severity": self.severity,
+            "category": self.category,
+            "ipAddress": self.ip_address,
+            "userId": self.user_id,
+            "userEmail": self.user_email,
+            "endpoint": self.endpoint,
+            "summary": self.summary,
+            "details": details,
+            "emailSent": bool(self.email_sent),
         }
 
 
@@ -692,6 +874,12 @@ def api_auth_register():
     """Register a new user account with email and secure password."""
     client_ip = get_client_ip()
     if is_rate_limited("register", client_ip, max_requests=10, window_seconds=3600):
+        record_security_alert(
+            "auth_rate_limit",
+            "Rate limit exceeded on register endpoint",
+            severity="MEDIUM",
+            ip_address=client_ip,
+        )
         return jsonify({
             "status": "error",
             "message": "Too many registration attempts from your network. Please try again later."
@@ -757,6 +945,12 @@ def api_auth_login():
     """Authenticate an existing user with email and password."""
     client_ip = get_client_ip()
     if is_rate_limited("login", client_ip, max_requests=15, window_seconds=60):
+        record_security_alert(
+            "auth_rate_limit",
+            "Rate limit exceeded on login endpoint",
+            severity="MEDIUM",
+            ip_address=client_ip,
+        )
         return jsonify({
             "status": "error",
             "message": "Too many login attempts. Please wait a minute and try again."
@@ -852,6 +1046,171 @@ def send_email_via_smtp(recipient_email, subject, text_content, html_content=Non
         return False, str(e)
 
 
+def record_security_alert(
+    category,
+    summary,
+    severity="MEDIUM",
+    ip_address=None,
+    user=None,
+    user_id=None,
+    endpoint=None,
+    details=None,
+    send_email=True,
+    cooldown_seconds=None,
+):
+    """
+    Record a Terms of Service, privacy, or security violation/alert to server logs,
+    SQLite `sky_art_alerts`, and cooldown-throttled SMTP email notifications.
+    """
+    severity = str(severity or "MEDIUM").upper()
+    if severity not in ("HIGH", "MEDIUM", "LOW"):
+        severity = "MEDIUM"
+
+    try:
+        resolved_ip = ip_address or getattr(request, "_client_ip", None) or get_client_ip()
+    except RuntimeError:
+        resolved_ip = ip_address or "-"
+
+    resolved_user = user
+    if resolved_user is None:
+        try:
+            resolved_user = getattr(request, "_current_user", None)
+        except RuntimeError:
+            resolved_user = None
+
+    resolved_uid = user_id or (resolved_user.id if resolved_user else None)
+    if not resolved_uid:
+        try:
+            resolved_uid = getattr(request, "_skyart_user_id", None)
+        except RuntimeError:
+            resolved_uid = None
+
+    resolved_email = resolved_user.email if resolved_user else None
+
+    if endpoint:
+        resolved_endpoint = endpoint
+    else:
+        try:
+            resolved_endpoint = f"{request.method} {request.path}"
+        except RuntimeError:
+            resolved_endpoint = "-"
+
+    safe_summary = str(summary or "")[:300]
+    actor_label = resolved_email or resolved_uid or "Anonymous"
+
+    app.logger.warning(
+        f"[ALERT] [{severity}] [{category}] IP: {resolved_ip or '-'} | User: {actor_label} | Endpoint: {resolved_endpoint or '-'} | {safe_summary}"
+    )
+
+    alert_rec = None
+    try:
+        alert_rec = SkyArtAlert(
+            severity=severity,
+            category=str(category)[:64],
+            ip_address=str(resolved_ip)[:50] if resolved_ip else None,
+            user_id=str(resolved_uid)[:100] if resolved_uid else None,
+            user_email=str(resolved_email)[:255] if resolved_email else None,
+            endpoint=str(resolved_endpoint)[:200] if resolved_endpoint else None,
+            summary=safe_summary,
+            details_json=json.dumps(details) if details else None,
+            email_sent=False,
+        )
+        db.session.add(alert_rec)
+        db.session.commit()
+    except Exception as db_err:
+        try:
+            db.session.rollback()
+        except Exception:
+            pass
+        app.logger.error(f"[ALERT] Failed to persist SkyArtAlert row: {db_err}")
+        alert_rec = None
+
+    should_dispatch_email = (
+        bool(send_email)
+        and severity in ("HIGH", "MEDIUM")
+        and (
+            not app.config.get("TESTING")
+            or bool(app.config.get("ALERT_SEND_EMAIL_IN_TESTS"))
+        )
+    )
+    if not should_dispatch_email:
+        return alert_rec
+
+    effective_cooldown = (
+        cooldown_seconds
+        if cooldown_seconds is not None
+        else get_alert_cooldown_seconds()
+    )
+    cooldown_key = f"{category}:{resolved_ip or resolved_uid or 'global'}"
+    now = time.time()
+    last_sent = _alert_email_cooldowns.get(cooldown_key, 0)
+    if now - last_sent < effective_cooldown:
+        return alert_rec
+
+    _alert_email_cooldowns[cooldown_key] = now
+    recipient = get_alert_recipient_email()
+    subject = f"[SkyArt ALERT - {severity}] {category}: {safe_summary[:80]}"
+    timestamp_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+
+    details_pretty = json.dumps(details, indent=2) if details else "None"
+    text_body = (
+        f"SkyArt Security & Policy Alert\n"
+        f"{'=' * 50}\n"
+        f"Severity:  {severity}\n"
+        f"Category:  {category}\n"
+        f"Summary:   {safe_summary}\n"
+        f"Timestamp: {timestamp_str}\n"
+        f"IP Addr:   {resolved_ip or '-'}\n"
+        f"User:      {actor_label}\n"
+        f"Endpoint:  {resolved_endpoint or '-'}\n\n"
+        f"Details:\n{details_pretty}\n"
+    )
+    html_body = (
+        f"<html><body style=\"font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; color: #1e293b;\">"
+        f"<div style=\"max-width: 600px; margin: 0 auto; border: 1px solid #cbd5e1; border-radius: 10px; padding: 20px;\">"
+        f"<h2 style=\"margin-top: 0; color: {'#dc2626' if severity == 'HIGH' else '#d97706'};\">"
+        f"SkyArt Security &amp; Policy Alert [{html.escape(severity)}]</h2>"
+        f"<p><strong>Category:</strong> {html.escape(str(category))}<br>"
+        f"<strong>Summary:</strong> {html.escape(safe_summary)}</p>"
+        f"<table style=\"width: 100%; border-collapse: collapse; font-size: 14px;\">"
+        f"<tr><td style=\"padding: 4px 8px; font-weight: bold;\">Timestamp</td><td>{html.escape(timestamp_str)}</td></tr>"
+        f"<tr><td style=\"padding: 4px 8px; font-weight: bold;\">IP Address</td><td>{html.escape(str(resolved_ip or '-'))}</td></tr>"
+        f"<tr><td style=\"padding: 4px 8px; font-weight: bold;\">User</td><td>{html.escape(str(actor_label))}</td></tr>"
+        f"<tr><td style=\"padding: 4px 8px; font-weight: bold;\">Endpoint</td><td>{html.escape(str(resolved_endpoint or '-'))}</td></tr>"
+        f"</table>"
+        f"<pre style=\"background: #f8fafc; padding: 10px; border-radius: 6px; overflow-x: auto;\">{html.escape(details_pretty)}</pre>"
+        f"</div></body></html>"
+    )
+
+    alert_id = alert_rec.id if alert_rec is not None else None
+
+    if app.config.get("ALERT_SYNC_EMAIL", False):
+        sent_ok, _ = send_email_via_smtp(recipient, subject, text_body, html_body)
+        if alert_rec is not None:
+            try:
+                alert_rec.email_sent = bool(sent_ok)
+                db.session.commit()
+            except Exception:
+                db.session.rollback()
+    else:
+        def _async_dispatch(aid):
+            sent_ok, _ = send_email_via_smtp(recipient, subject, text_body, html_body)
+            if aid is not None and sent_ok:
+                try:
+                    with app.app_context():
+                        rec = db.session.get(SkyArtAlert, aid)
+                        if rec:
+                            rec.email_sent = True
+                            db.session.commit()
+                except Exception:
+                    pass
+
+        t = threading.Thread(target=_async_dispatch, args=(alert_id,), daemon=True)
+        t.start()
+
+    return alert_rec
+
+
 def send_password_verification_code_email(recipient_email, code, pilot_name=None):
     """Send a 6-digit verification code email for password update or recovery."""
     greeting = f"Hello {pilot_name}," if pilot_name else "Hello Pilot,"
@@ -914,6 +1273,12 @@ def api_auth_password_reset_request():
     """Request a 6-digit email verification code for password change or recovery."""
     client_ip = get_client_ip()
     if is_rate_limited("pwd_reset_req", client_ip, max_requests=10, window_seconds=900):
+        record_security_alert(
+            "auth_rate_limit",
+            "Rate limit exceeded on pwd_reset_req endpoint",
+            severity="MEDIUM",
+            ip_address=client_ip,
+        )
         return jsonify({
             "status": "error",
             "message": "Too many requests. Please wait a few minutes before requesting another code."
@@ -979,6 +1344,12 @@ def api_auth_password_reset_verify():
     """Verify 6-digit email code and update password."""
     client_ip = get_client_ip()
     if is_rate_limited("pwd_reset_verify", client_ip, max_requests=15, window_seconds=900):
+        record_security_alert(
+            "auth_rate_limit",
+            "Rate limit exceeded on pwd_reset_verify endpoint",
+            severity="MEDIUM",
+            ip_address=client_ip,
+        )
         return jsonify({
             "status": "error",
             "message": "Too many attempts. Please wait a few minutes before trying again."
@@ -1039,6 +1410,13 @@ def api_auth_password_reset_verify():
         if remaining == 0:
             token.used = True
             db.session.commit()
+            record_security_alert(
+                "otp_brute_force",
+                f"Password reset OTP invalidated after 5 failed attempts for {user.email}",
+                severity="HIGH",
+                ip_address=client_ip,
+                user=user,
+            )
             return jsonify({
                 "status": "error",
                 "message": "Too many incorrect attempts. This code has been invalidated. Please request a new code."
@@ -1120,6 +1498,15 @@ def api_user_profile():
         app.logger.info(
             f"[PROFILE] Updated profile for user {user.email} (Tail: {user.tail_number}, Name: {user.pilot_name})"
         )
+        suspicious_match = detect_suspicious_input(pilot_name, tail_number, aircraft_type)
+        if suspicious_match:
+            record_security_alert(
+                "suspicious_input",
+                f"Suspicious script/HTML pattern ({suspicious_match}) in Pilot Profile update",
+                severity="MEDIUM",
+                user=user,
+                details={"matched": suspicious_match, "fields": ["pilotName", "tailNumber", "aircraftType"]},
+            )
         return jsonify({
             "status": "success",
             "message": "Pilot profile updated successfully.",
@@ -1223,6 +1610,23 @@ def api_save_sky_art_drawing():
                 401,
             )
         uid = user.id
+        client_ip = getattr(request, "_client_ip", None) or get_client_ip()
+
+        if is_rate_limited("save_drawing", f"{uid}:{client_ip}", max_requests=30, window_seconds=600):
+            record_security_alert(
+                "drawing_rate_limit",
+                f"Drawing save rate limit exceeded (30 in 600s) for {user.email}",
+                severity="MEDIUM",
+                ip_address=client_ip,
+                user=user,
+            )
+            return (
+                jsonify({
+                    "status": "error",
+                    "message": "Too many drawing saves in a short period. Please wait a few minutes and try again.",
+                }),
+                429,
+            )
 
         data = request.get_json(silent=True) or {}
         name = (data.get("name") or "").strip()
@@ -1240,14 +1644,38 @@ def api_save_sky_art_drawing():
                 400,
             )
 
+        if len(base_points) > 50000:
+            record_security_alert(
+                "oversized_drawing_payload",
+                f"Drawing save exceeded 50,000 waypoint limit ({len(base_points)} points)",
+                severity="MEDIUM",
+                ip_address=client_ip,
+                user=user,
+                details={"pointCount": len(base_points), "drawingId": drawing_id},
+            )
+            return (
+                jsonify({
+                    "status": "error",
+                    "message": "Drawing exceeds maximum allowed waypoint count (50,000).",
+                }),
+                400,
+            )
+
         drawing = db.session.get(SkyArtDrawing, drawing_id)
         if not drawing:
             drawing = SkyArtDrawing(id=drawing_id, user_id=uid)
             db.session.add(drawing)
         elif drawing.user_id and drawing.user_id != uid:
+            record_security_alert(
+                "cross_user_tampering",
+                f"User attempted to overwrite drawing '{drawing_id}' owned by user {drawing.user_id}",
+                severity="HIGH",
+                ip_address=client_ip,
+                user=user,
+                details={"targetDrawingId": drawing_id, "ownerUserId": drawing.user_id},
+            )
             return jsonify({"status": "error", "message": "Unauthorized"}), 403
 
-        client_ip = getattr(request, "_client_ip", None) or get_client_ip()
         drawing.name = name
         drawing.user_id = uid
         drawing.ip_address = client_ip
@@ -1265,6 +1693,16 @@ def api_save_sky_art_drawing():
             drawing.base_contours_json = None
 
         db.session.commit()
+        suspicious_match = detect_suspicious_input(name)
+        if suspicious_match:
+            record_security_alert(
+                "suspicious_input",
+                f"Suspicious script/HTML pattern ({suspicious_match}) in saved drawing name",
+                severity="MEDIUM",
+                ip_address=client_ip,
+                user=user,
+                details={"matched": suspicious_match, "drawingId": drawing.id, "name": name[:120]},
+            )
         # Server-side logging of saved art name associated with client IP address and user
         user_info = f"{user.email} (Tail: {user.tail_number or '-'})" if user else uid
         app.logger.info(
@@ -1288,9 +1726,17 @@ def api_delete_sky_art_drawing(drawing_id):
         uid = user.id
         drawing = db.session.get(SkyArtDrawing, drawing_id)
         if drawing:
-            if drawing.user_id and drawing.user_id != uid:
-                return jsonify({"status": "error", "message": "Unauthorized"}), 403
             client_ip = getattr(request, "_client_ip", None) or get_client_ip()
+            if drawing.user_id and drawing.user_id != uid:
+                record_security_alert(
+                    "cross_user_tampering",
+                    f"User attempted to delete drawing '{drawing_id}' owned by user {drawing.user_id}",
+                    severity="HIGH",
+                    ip_address=client_ip,
+                    user=user,
+                    details={"targetDrawingId": drawing_id, "ownerUserId": drawing.user_id},
+                )
+                return jsonify({"status": "error", "message": "Unauthorized"}), 403
             art_name = drawing.name
             db.session.delete(drawing)
             db.session.commit()
@@ -1572,6 +2018,19 @@ def api_sky_art_feedback():
     and sends an email to vans.rv7.pilot@gmail.com with subject 'SkyArt Feedback'.
     """
     try:
+        client_ip = getattr(request, "_client_ip", None) or get_client_ip()
+        uid = getattr(request, "_skyart_user_id", None)
+
+        if is_rate_limited("feedback", client_ip, max_requests=5, window_seconds=900):
+            record_security_alert(
+                "feedback_rate_limit",
+                "Feedback rate limit exceeded (5 in 900s)",
+                severity="MEDIUM",
+                ip_address=client_ip,
+                user_id=uid,
+            )
+            return jsonify({"error": "Too many feedback submissions. Please wait a few minutes and try again."}), 429
+
         data = request.get_json(silent=True) or {}
         message = (data.get("message") or "").strip()
         if not message:
@@ -1592,9 +2051,6 @@ def api_sky_art_feedback():
         diagnostics = data.get("diagnostics")
         diag_json = json.dumps(diagnostics) if diagnostics else None
 
-        client_ip = getattr(request, "_client_ip", None) or get_client_ip()
-        uid = getattr(request, "_skyart_user_id", None)
-
         feedback = SkyArtFeedback(
             user_id=uid,
             ip_address=client_ip,
@@ -1612,6 +2068,33 @@ def api_sky_art_feedback():
         app.logger.info(
             f"[FEEDBACK] Received feedback from '{sender_name}' <{sender_email}> | Subject: '{subject}' | Category: {category} | IP: {client_ip} | Message: {message[:120]}"
         )
+
+        if is_privacy_or_deletion_request(subject, message):
+            record_security_alert(
+                "privacy_data_request",
+                f"Account/data privacy request received from '{sender_name or 'Anonymous'}' <{sender_email or 'no-email'}>",
+                severity="HIGH",
+                ip_address=client_ip,
+                user_id=uid,
+                details={
+                    "senderName": sender_name,
+                    "senderEmail": sender_email,
+                    "subject": subject,
+                    "messagePreview": message[:250],
+                },
+                cooldown_seconds=300,
+            )
+
+        suspicious_match = detect_suspicious_input(sender_name, subject, message)
+        if suspicious_match:
+            record_security_alert(
+                "suspicious_input",
+                f"Suspicious script/HTML pattern ({suspicious_match}) in feedback submission",
+                severity="MEDIUM",
+                ip_address=client_ip,
+                user_id=uid,
+                details={"matched": suspicious_match, "subject": subject[:120]},
+            )
 
         recipient = "vans.rv7.pilot@gmail.com"
         email_sent = False
