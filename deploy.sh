@@ -5,22 +5,24 @@
 set -euo pipefail
 
 DEFAULT_LAN_SERVER="georgefahmy@192.168.68.89"
-DEFAULT_WAN_SERVER="georgefahmy@68.189.58.242"
+DEFAULT_TUNNEL_SERVER="pi"
 SERVER="${SERVER:-}"
 
 if [ -z "$SERVER" ]; then
-  if python3 -c "import socket; s=socket.socket(); s.settimeout(0.8); exit(0 if s.connect_ex(('192.168.68.89', 22))==0 else 1)" 2>/dev/null; then
+  if ssh -o ConnectTimeout=2 -o BatchMode=yes "$DEFAULT_LAN_SERVER" true 2>/dev/null; then
     SERVER="$DEFAULT_LAN_SERVER"
     SERVER_DESC="Local Home LAN ($SERVER)"
   else
-    SERVER="$DEFAULT_WAN_SERVER"
-    SERVER_DESC="Remote WAN ($SERVER)"
+    SERVER="$DEFAULT_TUNNEL_SERVER"
+    SERVER_DESC="Cloudflare Tunnel SSH ($SERVER)"
   fi
 else
   SERVER_DESC="Custom Server ($SERVER)"
 fi
 
-REMOTE_DIR="/home/georgefahmy/Documents/sky_art"
+REMOTE_STACK_DIR="/media/georgefahmy/SSD1/apps/sky_art"
+REMOTE_DIR="${REMOTE_STACK_DIR}/repo"
+CONTAINER_NAME="sky-art"
 
 echo "🧪 [1/4] Running local verification tests..."
 node tests/test_zoom_pan_sync.js
@@ -35,32 +37,36 @@ echo "🚀 [2/4] Pushing latest local commits to GitHub..."
 CURRENT_BRANCH="$(git rev-parse --abbrev-ref HEAD)"
 git push origin "$CURRENT_BRANCH"
 
-echo "📥 [3/4] Pulling updates on production server ($SERVER)..."
+echo "📥 [3/4] Pulling updates on production server ($SERVER_DESC)..."
 ssh "$SERVER" "bash -s" <<EOF
 set -euo pipefail
 cd "$REMOTE_DIR"
-git pull origin "$CURRENT_BRANCH"
+git pull --rebase --autostash origin "$CURRENT_BRANCH"
 
-# Update systemd service file if changed
-if [ -f "sky-art.service" ]; then
-    mkdir -p ~/.config/systemd/user
-    cp sky-art.service ~/.config/systemd/user/sky-art.service
-    systemctl --user daemon-reload
-fi
+echo "🐳 [4/4] Rebuilding and restarting $CONTAINER_NAME via Docker Compose..."
+cd "$REMOTE_STACK_DIR"
+docker compose up -d --build
 
-# Update Python dependencies if requirements.txt was changed
-if [ -f "requirements.txt" ]; then
-    ./venv/bin/pip install -q -r requirements.txt
-fi
+echo "🩺 Waiting for container health check..."
+HEALTHY=0
+LAST_STATUS="unknown"
+for i in \$(seq 1 30); do
+    LAST_STATUS="\$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' "$CONTAINER_NAME" 2>/dev/null || echo "missing")"
+    if [ "\$LAST_STATUS" = "healthy" ] || [ "\$LAST_STATUS" = "running" ]; then
+        HEALTHY=1
+        break
+    fi
+    if [ "\$LAST_STATUS" = "unhealthy" ] || [ "\$LAST_STATUS" = "exited" ] || [ "\$LAST_STATUS" = "dead" ]; then
+        break
+    fi
+    sleep 1
+done
 
-echo "🔄 [4/4] Restarting SkyArt background service..."
-systemctl --user restart sky-art
-
-# Verify service is running
-if systemctl --user is-active --quiet sky-art; then
-    echo "✅ SkyArt successfully updated and running healthy!"
+if [ "\$HEALTHY" -eq 1 ]; then
+    echo "✅ SkyArt ($CONTAINER_NAME) is \$LAST_STATUS!"
 else
-    echo "❌ Error: Service failed to start. Run 'journalctl --user -u sky-art -e' to inspect."
+    echo "❌ Error: Container $CONTAINER_NAME failed health check (status: \$LAST_STATUS). Last logs:"
+    docker logs --tail 30 "$CONTAINER_NAME" || true
     exit 1
 fi
 EOF
