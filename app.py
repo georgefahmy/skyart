@@ -422,9 +422,42 @@ def get_or_create_user_id():
     return new_uid, True
 
 
+_HEALTH_CHECK_PATHS = frozenset({"/health", "/healthz"})
+_LOOPBACK_IPS = frozenset({"127.0.0.1", "::1", "localhost"})
+
+
+def has_proxy_client_ip_header():
+    return any(
+        bool((request.headers.get(header) or "").strip())
+        for header in ("CF-Connecting-IP", "X-Forwarded-For", "X-Real-IP")
+    )
+
+
+def should_skip_access_log(client_ip, user, status_code):
+    if request.path.startswith("/api/admin/"):
+        return True
+    if request.path in _HEALTH_CHECK_PATHS and status_code < 500:
+        return True
+    if (
+        status_code < 400
+        and user is None
+        and request.method in ("GET", "HEAD")
+        and request.path == "/"
+        and client_ip in _LOOPBACK_IPS
+        and not has_proxy_client_ip_header()
+    ):
+        return True
+    return False
+
+
 @app.before_request
 def identify_user_instance():
     request._client_ip = get_client_ip()
+    if request.path in _HEALTH_CHECK_PATHS:
+        request._current_user = None
+        request._skyart_user_id = None
+        request._skyart_user_id_is_new = False
+        return
     user = get_current_user()
     request._current_user = user
     if user:
@@ -438,6 +471,8 @@ def identify_user_instance():
 
 @app.after_request
 def log_request_access(response):
+    if request.path.startswith("/api/admin/"):
+        return response
     client_ip = getattr(request, "_client_ip", None) or get_client_ip()
     user = getattr(request, "_current_user", None)
     if user:
@@ -449,9 +484,10 @@ def log_request_access(response):
         user_str = f"Anonymous ({uid})"
 
     # Server-side logging of IP address and user accessing the website
-    app.logger.info(
-        f"[ACCESS] IP: {client_ip} | User: {user_str} | {request.method} {request.path} -> {response.status_code}"
-    )
+    if not should_skip_access_log(client_ip, user, response.status_code):
+        app.logger.info(
+            f"[ACCESS] IP: {client_ip} | User: {user_str} | {request.method} {request.path} -> {response.status_code}"
+        )
 
     if response.status_code == 404:
         triggered, hit_count, is_probe_burst = record_scanner_404(client_ip, request.path)
@@ -2210,6 +2246,18 @@ def apple_touch_icon():
 def robots():
     """Serves standard search engine crawler rules."""
     return app.send_static_file("robots.txt")
+
+
+@app.route("/health", methods=["GET", "HEAD"])
+@app.route("/healthz", methods=["GET", "HEAD"])
+def health_check():
+    """Lightweight health check endpoint for Docker and uptime monitors."""
+    return jsonify({"status": "ok"}), 200
+
+
+from scripts.admin_insights import create_admin_insights_blueprint
+
+app.register_blueprint(create_admin_insights_blueprint(db_path, LOG_FILE))
 
 
 if __name__ == "__main__":

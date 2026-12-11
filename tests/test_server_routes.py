@@ -1,4 +1,8 @@
+import os
+import tempfile
 import unittest
+from unittest.mock import patch
+from flask import Flask
 from app import (
     app,
     db,
@@ -7,6 +11,7 @@ from app import (
     _scanner_404_records,
     _scanner_burst_cooldowns,
 )
+from scripts.admin_insights import create_admin_insights_blueprint
 
 class TestServerIntegrity(unittest.TestCase):
     def setUp(self):
@@ -344,6 +349,94 @@ class TestServerIntegrity(unittest.TestCase):
         self.assertEqual(res_home.status_code, 200)
         self.assertIn(b'privacyPolicyDialog', res_home.data)
         self.assertIn(b'/privacy', res_home.data)
+
+    def test_health_check_endpoints(self):
+        """Verify /health and /healthz return 200 without cookies or [ACCESS] logs."""
+        for method, path, headers in [
+            ("GET", "/health", {}),
+            ("GET", "/healthz", {}),
+            ("HEAD", "/health", {}),
+            ("GET", "/health", {"X-Forwarded-For": "172.22.0.1"}),
+            ("GET", "/healthz", {"CF-Connecting-IP": "192.0.2.50"}),
+        ]:
+            with self.assertNoLogs(app.logger, level="INFO"):
+                res = self.client.open(path, method=method, headers=headers)
+            self.assertEqual(res.status_code, 200)
+            if method == "GET":
+                self.assertEqual(res.get_json(), {"status": "ok"})
+            set_cookies = "\n".join(res.headers.getlist("Set-Cookie"))
+            self.assertNotIn("skyart_uid=", set_cookies)
+
+    def test_loopback_root_probe_not_logged_but_proxied_is(self):
+        """Verify unproxied loopback GET/HEAD / probes are not logged, while proxied requests are."""
+        for method in ("GET", "HEAD"):
+            fresh_client = app.test_client()
+            with self.assertNoLogs(app.logger, level="INFO"):
+                res = fresh_client.open("/", method=method)
+            self.assertEqual(res.status_code, 200)
+            set_cookies = "\n".join(res.headers.getlist("Set-Cookie"))
+            self.assertIn("skyart_uid=", set_cookies)
+
+        with self.assertLogs(app.logger, level="INFO") as cm_ext:
+            res_ext = self.client.get("/", headers={"X-Forwarded-For": "198.51.100.42"})
+        self.assertEqual(res_ext.status_code, 200)
+        self.assertIn("[ACCESS] IP: 198.51.100.42", "\n".join(cm_ext.output))
+
+        with self.assertLogs(app.logger, level="INFO") as cm_proxied_loopback:
+            res_proxied = self.client.get("/", headers={"X-Forwarded-For": "127.0.0.1"})
+        self.assertEqual(res_proxied.status_code, 200)
+        self.assertIn("[ACCESS] IP: 127.0.0.1", "\n".join(cm_proxied_loopback.output))
+
+    def test_admin_insights_filters_historical_loopback_healthchecks(self):
+        """Verify Admin Insights views exclude historical loopback GET/HEAD / -> 200 probes."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            log_path = os.path.join(tmpdir, "sky_art.log")
+            db_file = os.path.join(tmpdir, "missing.db")
+            lines = [
+                "2026-12-11 08:45:27,247 [INFO] [ACCESS] IP: 127.0.0.1 | User: Anonymous (usr_ffd9a58b3ac249d58a4fd8195555593e4) | GET / -> 200",
+                "2026-12-11 08:45:57,760 [INFO] [ACCESS] IP: ::1 | User: Anonymous (usr_d6877ab8cde645c0a749f97166b5c07e) | HEAD / -> 200",
+                "2026-12-11 08:46:10,100 [INFO] [ACCESS] IP: 68.189.58.242 | User: Anonymous (usr_abc12345) | GET / -> 200",
+                "2026-12-11 08:47:15,200 [INFO] [ACCESS] IP: 127.0.0.1 | User: pilot@example.com | POST /api/auth/login -> 200",
+            ]
+            with open(log_path, "w", encoding="utf-8") as fh:
+                fh.write("\n".join(lines) + "\n")
+
+            test_app = Flask(__name__)
+            test_app.register_blueprint(create_admin_insights_blueprint(db_file, log_path))
+            admin_client = test_app.test_client()
+            headers = {
+                "X-Auth-Proxy-Secret": "test-portal-secret",
+                "X-Auth-User-Role": "admin",
+            }
+
+            with patch.dict(os.environ, {"PORTAL_PROXY_SECRET": "test-portal-secret"}):
+                res_access = admin_client.get("/api/admin/views/access", headers=headers)
+                self.assertEqual(res_access.status_code, 200)
+                access_data = res_access.get_json()
+                self.assertEqual(access_data["total"], 2)
+                joined_access = "\n".join(access_data["lines"])
+                self.assertIn("68.189.58.242", joined_access)
+                self.assertIn("POST /api/auth/login -> 200", joined_access)
+                self.assertNotIn("usr_ffd9a58b3ac249d58a4fd8195555593e4", joined_access)
+                self.assertNotIn("usr_d6877ab8cde645c0a749f97166b5c07e", joined_access)
+
+                res_ips = admin_client.get("/api/admin/views/ips", headers=headers)
+                self.assertEqual(res_ips.status_code, 200)
+                ip_rows = {row["ip"]: row for row in res_ips.get_json()["rows"]}
+                self.assertEqual(set(ip_rows.keys()), {"68.189.58.242", "127.0.0.1"})
+                self.assertEqual(ip_rows["68.189.58.242"]["requests"], 1)
+                self.assertEqual(ip_rows["68.189.58.242"]["share"], "50.0%")
+                self.assertEqual(ip_rows["127.0.0.1"]["requests"], 1)
+                self.assertEqual(ip_rows["127.0.0.1"]["share"], "50.0%")
+
+                res_users = admin_client.get("/api/admin/views/user-stats", headers=headers)
+                self.assertEqual(res_users.status_code, 200)
+                users = {row["user"] for row in res_users.get_json()["rows"]}
+                self.assertEqual(users, {"Anonymous (usr_abc12345)", "pilot@example.com"})
+
+                res_all = admin_client.get("/api/admin/views/all", headers=headers)
+                self.assertEqual(res_all.status_code, 200)
+                self.assertEqual(res_all.get_json()["total"], 4)
 
 
 if __name__ == '__main__':
