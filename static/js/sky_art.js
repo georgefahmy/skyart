@@ -6592,7 +6592,7 @@
         if (typeof heic2any !== 'undefined') return;
         return new Promise((resolve, reject) => {
             const script = document.createElement('script');
-            script.src = 'https://cdn.jsdelivr.net/npm/heic2any@0.0.4/dist/heic2any.min.js';
+            script.src = '/static/vendor/heic2any/heic2any.min.js';
             script.onload = () => resolve();
             script.onerror = () => reject(new Error("Failed to load HEIF decoder library (heic2any)."));
             document.head.appendChild(script);

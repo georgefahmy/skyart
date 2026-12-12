@@ -438,6 +438,39 @@ class TestServerIntegrity(unittest.TestCase):
                 self.assertEqual(res_all.status_code, 200)
                 self.assertEqual(res_all.get_json()["total"], 4)
 
+    def test_self_hosted_vendor_assets(self):
+        """Verify UI pages use self-hosted vendor assets and all vendored files are served."""
+        for route in ("/", "/terms", "/privacy"):
+            res = self.client.get(route)
+            self.assertEqual(res.status_code, 200)
+            html = res.get_data(as_text=True)
+            self.assertIn("/static/vendor/bootstrap/bootstrap.min.css", html)
+            self.assertIn("/static/vendor/bootstrap-icons/bootstrap-icons.min.css", html)
+            self.assertNotIn("cdn.jsdelivr.net", html)
+            self.assertNotIn("unpkg.com", html)
+            self.assertNotIn("cdnjs.cloudflare.com", html)
+
+        vendor_paths = (
+            "/static/vendor/bootstrap/bootstrap.min.css",
+            "/static/vendor/bootstrap/bootstrap.bundle.min.js",
+            "/static/vendor/bootstrap-icons/bootstrap-icons.min.css",
+            "/static/vendor/bootstrap-icons/fonts/bootstrap-icons.woff2",
+            "/static/vendor/bootstrap-icons/fonts/bootstrap-icons.woff",
+            "/static/vendor/leaflet/leaflet.css",
+            "/static/vendor/leaflet/leaflet.js",
+            "/static/vendor/leaflet/images/marker-icon.png",
+            "/static/vendor/leaflet/images/marker-icon-2x.png",
+            "/static/vendor/leaflet/images/marker-shadow.png",
+            "/static/vendor/leaflet/images/layers.png",
+            "/static/vendor/leaflet/images/layers-2x.png",
+            "/static/vendor/qrcodejs/qrcode.min.js",
+            "/static/vendor/heic2any/heic2any.min.js",
+        )
+        for path in vendor_paths:
+            with self.client.get(path) as res:
+                self.assertEqual(res.status_code, 200, f"Failed to load {path}")
+                self.assertGreater(len(res.data), 0, f"Empty vendor asset {path}")
+
 
 if __name__ == '__main__':
     unittest.main()
