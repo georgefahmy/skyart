@@ -1,4 +1,5 @@
 import os
+import re
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -470,6 +471,56 @@ class TestServerIntegrity(unittest.TestCase):
             with self.client.get(path) as res:
                 self.assertEqual(res.status_code, 200, f"Failed to load {path}")
                 self.assertGreater(len(res.data), 0, f"Empty vendor asset {path}")
+
+    def test_stable_anonymous_user_id_and_cookie_policy(self):
+        """Verify cookieless requests from the same IP+UA share one stable usr_ ID and skip static/error cookies."""
+        headers_a = {
+            "X-Forwarded-For": "198.51.100.88",
+            "User-Agent": "SkyArtBot/1.0",
+        }
+        anon_re = re.compile(r"Anonymous \((usr_[0-9a-f]+)\)")
+
+        with self.assertLogs(app.logger, level="INFO") as cm:
+            c1 = app.test_client()
+            res_home = c1.get("/", headers=headers_a)
+            self.assertEqual(res_home.status_code, 200)
+            self.assertIn("skyart_uid=", "\n".join(res_home.headers.getlist("Set-Cookie")))
+
+            c2 = app.test_client()
+            with c2.get("/static/css/sky_art.css", headers=headers_a) as res_css:
+                self.assertEqual(res_css.status_code, 200)
+                self.assertNotIn("skyart_uid=", "\n".join(res_css.headers.getlist("Set-Cookie")))
+
+            c3 = app.test_client()
+            res_404 = c3.get("/nonexistent-probe", headers=headers_a)
+            self.assertEqual(res_404.status_code, 404)
+            self.assertNotIn("skyart_uid=", "\n".join(res_404.headers.getlist("Set-Cookie")))
+
+        ids_a = [m.group(1) for line in cm.output if (m := anon_re.search(line))]
+        self.assertEqual(len(ids_a), 3)
+        self.assertEqual(len(set(ids_a)), 1)
+
+        # Different User-Agent from same IP produces a different stable ID
+        with self.assertLogs(app.logger, level="INFO") as cm_b:
+            c4 = app.test_client()
+            res_b = c4.get("/", headers={
+                "X-Forwarded-For": "198.51.100.88",
+                "User-Agent": "OtherBrowser/2.0",
+            })
+            self.assertEqual(res_b.status_code, 200)
+        ids_b = [m.group(1) for line in cm_b.output if (m := anon_re.search(line))]
+        self.assertEqual(len(ids_b), 1)
+        self.assertNotEqual(ids_b[0], ids_a[0])
+
+        # X-User-ID header from localStorage syncs stale skyart_uid cookie
+        sync_client = app.test_client()
+        sync_client.get("/", headers=headers_a)
+        res_sync = sync_client.get(
+            "/api/sky_art/home_airport",
+            headers={**headers_a, "X-User-ID": "usr_synced_1234"},
+        )
+        self.assertEqual(res_sync.status_code, 200)
+        self.assertIn("skyart_uid=usr_synced_1234", "\n".join(res_sync.headers.getlist("Set-Cookie")))
 
 
 if __name__ == '__main__':

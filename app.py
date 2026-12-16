@@ -4,6 +4,8 @@ SkyArt - GPS Flight Art & ForeFlight Flight Plan Generator
 Standalone server application.
 """
 
+import hashlib
+import hmac
 import html
 import json
 import logging
@@ -406,7 +408,17 @@ def is_rate_limited(bucket_name, ip_address, max_requests, window_seconds):
     return False
 
 
-def get_or_create_user_id():
+def derive_anonymous_user_id(client_ip=None, user_agent=None):
+    """Derive a deterministic pseudonymous visitor ID for cookieless/parallel requests."""
+    ip = (client_ip or get_client_ip() or "unknown").strip()
+    ua = (user_agent if user_agent is not None else request.headers.get("User-Agent", "")).strip()[:256]
+    secret = app.secret_key or "skyart"
+    secret_bytes = secret if isinstance(secret, bytes) else str(secret).encode("utf-8")
+    digest = hmac.new(secret_bytes, f"{ip}|{ua}".encode("utf-8"), hashlib.sha256).hexdigest()[:16]
+    return f"usr_{digest}"
+
+
+def get_or_create_user_id(client_ip=None):
     # 1. Custom header from frontend (localStorage sync)
     uid = sanitize_user_id(request.headers.get("X-User-ID"))
     if uid:
@@ -417,13 +429,24 @@ def get_or_create_user_id():
     if uid:
         return uid, False
 
-    # 3. Generate a new persistent user instance ID
-    new_uid = f"usr_{uuid.uuid4().hex}"
-    return new_uid, True
+    # 3. Derive a stable pseudonymous visitor ID from client IP + User-Agent
+    return derive_anonymous_user_id(client_ip=client_ip), True
 
 
 _HEALTH_CHECK_PATHS = frozenset({"/health", "/healthz"})
 _LOOPBACK_IPS = frozenset({"127.0.0.1", "::1", "localhost"})
+_STATIC_ASSET_PATHS = frozenset({
+    "/favicon.ico",
+    "/robots.txt",
+    "/apple-touch-icon.png",
+    "/apple-touch-icon-precomposed.png",
+})
+
+
+def is_static_asset_path(path):
+    if not path:
+        return False
+    return path.startswith("/static/") or path in _STATIC_ASSET_PATHS
 
 
 def has_proxy_client_ip_header():
@@ -464,7 +487,7 @@ def identify_user_instance():
         request._skyart_user_id = user.id
         request._skyart_user_id_is_new = False
     else:
-        uid, is_new = get_or_create_user_id()
+        uid, is_new = get_or_create_user_id(client_ip=request._client_ip)
         request._skyart_user_id = uid
         request._skyart_user_id_is_new = is_new
 
@@ -515,9 +538,14 @@ def log_request_access(response):
 
 @app.after_request
 def persist_user_cookie(response):
+    if (
+        response.status_code >= 400
+        or is_static_asset_path(request.path)
+        or request.path.startswith("/api/admin/")
+    ):
+        return response
     uid = getattr(request, "_skyart_user_id", None)
-    is_new = getattr(request, "_skyart_user_id_is_new", False)
-    if uid and (is_new or USER_COOKIE_NAME not in request.cookies):
+    if uid and request.cookies.get(USER_COOKIE_NAME) != uid:
         response.set_cookie(
             USER_COOKIE_NAME,
             uid,
